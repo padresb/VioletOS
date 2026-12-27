@@ -2,8 +2,8 @@ import AppKit
 
 /// Feeds scroll-wheel events over a phone screen view to `ScrollTouch` and sends the touches it answers with.
 ///
-/// It watches the app's events instead of overriding `scrollWheel` on the view: SwiftUI's gestures sit over the view
-/// and decide who is hit, and the mouse-down that must lift a scrolling finger goes to them, not to the view.
+/// Watch wheel events across the window so a scroll keeps its original owner. A mouse press anywhere
+/// interrupts the scrolling finger before the pressed view handles its own input.
 final class ScrollTouchInput: NSResponder {
     private weak var view: NSView?
     private let send: (ScrollTouch.Out) -> Void

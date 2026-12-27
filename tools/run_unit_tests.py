@@ -1885,6 +1885,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("WhatsNewHost", [va / "WhatsNew.swift", va / "WhatsNewController.swift", ts / "WhatsNewHost.swift"], REPO / "build/tests/companion-store/whats-new", 12),
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),
         ("ScrollTouchHost", [va / "ScrollTouch.swift", ts / "ScrollTouchHost.swift"], REPO / "build/tests/companion-emulator/scroll-touch", 12),
+        ("PointerTouchHost", [va / "PointerTouch.swift", ts / "PointerTouchHost.swift"], REPO / "build/tests/companion-emulator/pointer-touch", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
             "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "ChatLock", "Codex", "CodexDirectTools", "CodexLogin", "CloudMCPServer", "AntigravityLogin", "Antigravity", "ClaudeCodeLogin", "ClaudeCode", "ChatSendRouter", "BuildPlace", "UnifiedChatStore", "ChatDatabase", "TaskLifecycle",
             "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacLocalChat", "PreviewToolBuildRecovery", "AppSlug", "BuildCardActions", "AppLanguagePolicy", "BuildCardSource", "ProjectCatalog", "ProjectHistory", "ProjectCoordinator", "ProjectSourceRestore", "BuildCardHistory", "LocalMemory", "MacChat", "VoiceChat", "LocalModelsStatus", "ModelInstaller")),

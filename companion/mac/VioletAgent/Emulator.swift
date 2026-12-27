@@ -475,9 +475,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         if timer != nil, abs(timerInterval - interval) < 0.001 { return }
         timer?.invalidate()
         timerInterval = interval
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        // Keep the legacy framebuffer polling while AppKit is tracking a mouse drag.
+        let refresh = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        timer = refresh
+        RunLoop.main.add(refresh, forMode: .common)
     }
 
     func resolveSource() -> ResolvedEmulatorSource? {
@@ -1031,6 +1034,11 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             throw EmulatorControlError.conflict("Emulator is not running with an active QMP socket.")
         }
         let targetRamURL = ramPath.map { URL(fileURLWithPath: $0) }
+        // A hard reset reuses the touch pipe but starts a new input session.
+        inputLock.withLock {
+            inputChannel.generation &+= 1
+            primaryTouchDown = false
+        }
         ramInspector.shmRing.rotateSessionBeforeReset(ramURL: targetRamURL)
         audioEngine.rotateSessionBeforeReset(ramURL: targetRamURL)
         shmTelemetry = nil
@@ -1940,13 +1948,6 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
     // MARK: - Touch & Gestures
 
-    /// A touch on the screen, normalized x and y from 0 to 1; up when `down` is false.
-    func touch(x: Double, y: Double, down: Bool) {
-        let px = max(0, min(Self.width - 1, Int(x * Double(Self.width))))
-        let py = max(0, min(Self.height - 1, Int(y * Double(Self.height))))
-        _ = touchPixel(x: px, y: py, down: down)
-    }
-
     @discardableResult
     func touchPixel(x: Int, y: Int, down: Bool) -> Bool {
         framebufferPipeline.noteDoorbellWake(fromDoorbell: false)
@@ -2043,7 +2044,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         enqueueKeyboardInput { _ = $0.sendKey(code: code, action: action) }
     }
 
-    private func currentInputSnapshot() -> (accepting: Bool, generation: UInt64) {
+    fileprivate func currentInputSnapshot() -> (accepting: Bool, generation: UInt64) {
         inputLock.lock()
         defer { inputLock.unlock() }
         return (inputChannel.acceptingInput && inputChannel.touchFD >= 0, inputChannel.generation)
@@ -5942,6 +5943,7 @@ private struct PromotionStagingPopover: View {
 /// Zero-copy Metal/IOSurface `CAMetalLayer` surface (with `CALayer` fallback) for emulator frames.
 private struct EmulatorSurfaceView: NSViewRepresentable {
     let emulator: Emulator
+    let focusScreen: () -> Void
 
     final class SurfaceNSView: NSView {
         weak var emulator: Emulator?
@@ -5951,6 +5953,62 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
         private var isDetached = false
         /// two-finger and wheel scrolling over the screen, as one finger dragging it
         private var scrollInput: ScrollTouchInput?
+        private var pointer = PointerTouch(width: Emulator.width, height: Emulator.height)
+        private var pointerGeneration: UInt64?
+        var focusScreen: (() -> Void)?
+
+        // Let AppKit dispatch only presses hit-tested to this view and track them through mouse-up.
+        override func mouseDown(with event: NSEvent) {
+            releasePointer()
+            guard !isDetached, let emulator, emulator.state == .running else { return }
+            let snapshot = emulator.currentInputSnapshot()
+            guard snapshot.accepting else { return }
+            scrollInput?.release()
+            focusScreen?()
+            pointerGeneration = snapshot.generation
+            forward(.down, event)
+        }
+
+        override func mouseDragged(with event: NSEvent) { forward(.move, event) }
+        override func mouseUp(with event: NSEvent) { forward(.up, event) }
+
+        private func forward(_ phase: PointerTouch.Phase, _ event: NSEvent) {
+            guard pointerGeneration != nil else { return }
+            let point = convert(event.locationInWindow, from: nil)
+            let mirror = phase == .down && event.modifierFlags.contains(.option)
+                && emulator?.ramInspector.shmRing.isDisplayReady == true
+            send(pointer.handle(phase, at: point, in: bounds, flipped: isFlipped, mirrored: mirror))
+        }
+
+        private func releasePointer() {
+            send(pointer.interrupt())
+            pointerGeneration = nil
+        }
+
+        private func send(_ samples: [PointerTouch.Sample]) {
+            guard !samples.isEmpty, let emulator else { return }
+            let snapshot = emulator.currentInputSnapshot()
+            guard snapshot.accepting, snapshot.generation == pointerGeneration else {
+                // The original guest is gone. Never continue an old press in its replacement.
+                _ = pointer.interrupt()
+                pointerGeneration = nil
+                return
+            }
+            for sample in samples {
+                let up = sample.phase == .up
+                if sample.mirrored {
+                    let state = sample.phase.rawValue
+                    _ = emulator.sendMultiTouch(contacts: [
+                        ShmTouchContact(x: sample.x, y: sample.y, slotId: 0, state: state),
+                        ShmTouchContact(x: Emulator.width - 1 - sample.x, y: Emulator.height - 1 - sample.y,
+                                        slotId: 1, state: state),
+                    ], resetAll: up)
+                } else {
+                    emulator.touchPixel(x: sample.x, y: sample.y, down: !up)
+                }
+                if up { pointerGeneration = nil }
+            }
+        }
 
         init(emulator: Emulator) {
             self.emulator = emulator
@@ -5983,10 +6041,18 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
             return l
         }
 
+        override func viewDidHide() {
+            releasePointer()
+            scrollInput?.release()
+            super.viewDidHide()
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            releasePointer()
             removeWindowObservers()
             invalidateDisplayLink()
+            guard !isDetached else { return }
             if scrollInput == nil, window != nil {
                 scrollInput = ScrollTouchInput(view: self, width: Emulator.width, height: Emulator.height) { [weak self] out in
                     switch out {
@@ -6007,20 +6073,7 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
                 return
             }
 
-            let center = NotificationCenter.default
-            let names: [Notification.Name] = [
-                NSWindow.didChangeOcclusionStateNotification,
-                NSWindow.didMiniaturizeNotification,
-                NSWindow.didDeminiaturizeNotification,
-                NSWindow.didChangeScreenNotification,
-            ]
-            for name in names {
-                let obs = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                    self?.handleWindowStateChange()
-                }
-                windowObservers.append(obs)
-            }
-
+            observeWindow(window)
             let visible = currentWindowVisibility()
             if let metalLayer = layer as? CAMetalLayer, emulator?.isLegacyRenderer == false {
                 displayLink = emulator?.attachDisplayLink(for: self, layer: metalLayer, isVisible: visible)
@@ -6087,6 +6140,29 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
             }
         }
 
+        private func observeWindow(_ window: NSWindow) {
+            let center = NotificationCenter.default
+            for (name, object) in [(NSApplication.didResignActiveNotification, nil),
+                                   (NSWindow.didResignKeyNotification, window),
+                                   (NSWindow.didMiniaturizeNotification, window)] as [(Notification.Name, AnyObject?)] {
+                windowObservers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                    self?.releasePointer()
+                })
+            }
+            let names: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didChangeScreenNotification,
+            ]
+            for name in names {
+                let obs = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    self?.handleWindowStateChange()
+                }
+                windowObservers.append(obs)
+            }
+        }
+
         private func removeWindowObservers() {
             let center = NotificationCenter.default
             for obs in windowObservers {
@@ -6101,8 +6177,12 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
         }
 
         func attach(to emulator: Emulator) {
-            isDetached = false
             self.emulator = emulator
+            if isDetached, let window {
+                observeWindow(window)
+                scrollInput?.windowChanged(window)
+            }
+            isDetached = false
             let scale = currentBackingScale()
             let drawableSize = CGSize(
                 width: max(1, round(bounds.width * scale)),
@@ -6124,9 +6204,10 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
         func detach() {
             guard !isDetached else { return }
             isDetached = true
+            releasePointer()
             removeWindowObservers()
             invalidateDisplayLink()
-            scrollInput?.release()
+            scrollInput?.stop()
             if let layer {
                 emulator?.detachSurface(layer)
             }
@@ -6139,11 +6220,13 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> SurfaceNSView {
         let view = SurfaceNSView(emulator: emulator)
+        view.focusScreen = focusScreen
         view.attach(to: emulator)
         return view
     }
 
     func updateNSView(_ nsView: SurfaceNSView, context: Context) {
+        nsView.focusScreen = focusScreen
         if nsView.emulator !== emulator {
             nsView.detach()
             nsView.attach(to: emulator)
@@ -6236,7 +6319,6 @@ struct EmulatorScreen: View {
     @ObservedObject private var phoneTwin = AppDelegate.shared.phoneTwinSync
     @ObservedObject private var host = AppDelegate.shared
     @FocusState private var screenFocused: Bool
-    @State private var optionMultiTouchActive = false
     @State private var pinchActive = false
 
     /// Violet's Home, as the app read it from the emulator (PhoneHome.png)
@@ -6264,44 +6346,17 @@ struct EmulatorScreen: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Violet.ground)
                     } else if emulator.state == .running || emulator.frame != nil {
-                        EmulatorSurfaceView(emulator: emulator)
-                            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                                .onChanged { v in
-                                    screenFocused = true
-                                    let nx = max(0.0, min(1.0, Double(v.location.x / (w - 12))))
-                                    let ny = max(0.0, min(1.0, Double(v.location.y / (h - 12))))
-                                    let px = Int((nx * Double(Emulator.width)).rounded())
-                                    let py = Int((ny * Double(Emulator.height)).rounded())
-                                    if NSEvent.modifierFlags.contains(.option), emulator.ramInspector.shmRing.isDisplayReady {
-                                        let st: UInt8 = optionMultiTouchActive ? 2 : 1
-                                        optionMultiTouchActive = true
-                                        _ = emulator.sendMultiTouch(contacts: [
-                                            ShmTouchContact(x: px, y: py, slotId: 0, state: st),
-                                            ShmTouchContact(x: 719 - px, y: 1599 - py, slotId: 1, state: st),
-                                        ])
-                                    } else {
-                                        optionMultiTouchActive = false
-                                        emulator.touch(x: nx, y: ny, down: true)
-                                    }
-                                }
-                                .onEnded { v in
-                                    let nx = max(0.0, min(1.0, Double(v.location.x / (w - 12))))
-                                    let ny = max(0.0, min(1.0, Double(v.location.y / (h - 12))))
-                                    let px = Int((nx * Double(Emulator.width)).rounded())
-                                    let py = Int((ny * Double(Emulator.height)).rounded())
-                                    if optionMultiTouchActive {
-                                        optionMultiTouchActive = false
-                                        _ = emulator.sendMultiTouch(contacts: [
-                                            ShmTouchContact(x: px, y: py, slotId: 0, state: 3),
-                                            ShmTouchContact(x: 719 - px, y: 1599 - py, slotId: 1, state: 3),
-                                        ], resetAll: true)
-                                    } else {
-                                        emulator.touch(x: 0, y: 0, down: false)
-                                    }
-                                })
+                        EmulatorSurfaceView(emulator: emulator) {
+                            screenFocused = true
+                            if pinchActive {
+                                pinchActive = false
+                                _ = emulator.sendMultiTouch(contacts: [], resetAll: true)
+                            }
+                        }
                             .simultaneousGesture(MagnifyGesture()
                                 .onChanged { v in
-                                    guard emulator.ramInspector.shmRing.isDisplayReady else { return }
+                                    guard NSEvent.pressedMouseButtons & 1 == 0,
+                                          emulator.ramInspector.shmRing.isDisplayReady else { return }
                                     let st: UInt8 = pinchActive ? 2 : 1
                                     pinchActive = true
                                     let dy = max(60, min(680, Int(220.0 * v.magnification)))
@@ -6311,6 +6366,7 @@ struct EmulatorScreen: View {
                                     ])
                                 }
                                 .onEnded { _ in
+                                    guard pinchActive else { return }
                                     pinchActive = false
                                     _ = emulator.sendMultiTouch(contacts: [], resetAll: true)
                                 })
