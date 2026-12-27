@@ -22,14 +22,21 @@ The featured Synth card remains searchable at [480 pt](338/apps-480-featured.png
 
 The installed Preview changed from 85% to 78%. The graph shows a seven-point drop. Preview does not report voltage, current or temperature. These separate host fixtures exercise [a charging Faceplate device](180/battery-faceplate-light-charging.png) and [a discharging Studio device](180/battery-studio-dark-discharge.png).
 
+In the combined release build, [Faceplate leaves a gap](180/final-resumed.png) while Settings is in the background. Opening Battery from the [Studio Settings search](180/studio-settings-battery.png) shows live simulated charge and history with missing sensors labeled.
+
 ## 201 · Home Search
 
 [Radio match](201/final-match.png) · [Return opens Radio](201/final-open.png) · [Wi-Fi match](201/wifi-match.png) · [Wi-Fi settings](201/wifi-target.png) · [Converter match](201/converter.png) · [Converter running](201/converter-reopen.png)
 
 A temporary note was [found by title](201/new-title.png) and [opened directly](201/new-open.png). A [body-only query](201/private.png) returned no note. The [deleted title](201/after-delete.png) no longer appeared. The Ask Violet action was never selected.
 
+The same lookup in Studio shows [Radio in the Home drawer](201/studio-match.png) and [the selected Radio note](201/studio-note.png).
+
 ## 220 · Night Light
 
 [Off](220/night-off.png) · [Adaptive without a sensor](220/final-adaptive.png) · [Pause](220/final-pause.png) · [Warm now](220/final-warm.png) · [Warm Notes](220/final-notes.png) · [Schedule and override retained across restart](220/reboot.png)
 
 The restart image came from the earlier dark-theme pass. The final source also covers [Studio controls](220/night-studio-dark.png) and a trusted prompt [without](220/studio-allow.png) and [with](220/studio-allow-night.png) warmth in host fixtures. No physical Fogona display was tested.
+
+
+The combined release build showed [Scheduled with automatic warmth](220/scheduled.png) and [the saved 20:15–06:45 interval, 78% strength and Adaptive pause after reboot](220/persisted-open.png). [Studio shows the same values with Night Light off](220/studio-night-open.png). All three are captures from the installed Preview.
